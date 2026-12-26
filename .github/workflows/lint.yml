@@ -1,0 +1,36 @@
+name: lint
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+    paths-ignore:
+      - '**.md'
+      - '.github/**'
+      - '!.github/workflows/lint.yml'
+  pull_request:
+    branches:
+      - main
+      - dev
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ^1.26
+          cache-dependency-path: '**/go.sum'
+      - name: Setup golangci-lint
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: latest
+          install-only: true
+      - name: Lint
+        run: |
+          make lint
