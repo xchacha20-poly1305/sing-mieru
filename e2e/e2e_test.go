@@ -95,7 +95,7 @@ func (d *countingUpstreamDialer) DialContext(ctx context.Context, network, addre
 	return &countingConn{Conn: conn, inBytes: &d.inBytes, outBytes: &d.outBytes}, nil
 }
 
-func pickAdjacentPortRange(t *testing.T) (uint16, string) {
+func pickAdjacentPortRange(t testing.TB) (uint16, string) {
 	t.Helper()
 	for range 64 {
 		p := uint16(15000 + mrand.IntN(14000))
@@ -114,7 +114,7 @@ func pickAdjacentPortRange(t *testing.T) (uint16, string) {
 	return 0, ""
 }
 
-func startTCPEchoServer(t *testing.T) M.Socksaddr {
+func startTCPEchoServer(t testing.TB) M.Socksaddr {
 	t.Helper()
 	listener, err := net.Listen(N.NetworkTCP, "127.0.0.1:0")
 	require.NoError(t, err)
@@ -134,7 +134,7 @@ func startTCPEchoServer(t *testing.T) M.Socksaddr {
 	return M.SocksaddrFromNet(listener.Addr()).Unwrap()
 }
 
-func startUDPEchoServer(t *testing.T) M.Socksaddr {
+func startUDPEchoServer(t testing.TB) M.Socksaddr {
 	t.Helper()
 	packetConn, err := net.ListenPacket(N.NetworkUDP, "127.0.0.1:0")
 	require.NoError(t, err)
@@ -308,7 +308,7 @@ func (h *singRelayHandler) NewPacketConnectionEx(ctx context.Context, conn N.Pac
 	}()
 }
 
-func startUpstreamServer(t *testing.T, ports, password string, pat *appctlpb.TrafficPattern) *sync.Map {
+func startUpstreamServer(t testing.TB, ports, password string, pat *appctlpb.TrafficPattern) *sync.Map {
 	t.Helper()
 	server := mieruserver.NewServer()
 	cfg := &appctlpb.ServerConfig{
@@ -421,7 +421,7 @@ func handleUpstreamAccepted(conn net.Conn, req *model.Request) {
 }
 
 func startUpstreamClient(
-	t *testing.T,
+	t testing.TB,
 	ports, username, password string,
 	pat *appctlpb.TrafficPattern,
 	handshakeMode appctlpb.HandshakeMode,
@@ -663,13 +663,9 @@ func runSingClientToUpstreamServer(t *testing.T, singPat *mieru.TrafficPattern, 
 	}
 }
 
-func runUpstreamClientToSingServer(t *testing.T, singPat *mieru.TrafficPattern, upPat *appctlpb.TrafficPattern) {
-	startPort, ports := pickAdjacentPortRange(t)
+func startSingServer(t testing.TB, startPort uint16, users []mieru.User[string], singPat *mieru.TrafficPattern) (*singRelayHandler, []net.Listener) {
+	t.Helper()
 	handler := &singRelayHandler{}
-	users := []mieru.User[string]{
-		{User: "alice", Username: "alice", Password: "alice-password"},
-		{User: "bob", Username: "bob", Password: "bob-password"},
-	}
 	service, err := mieru.NewService[string](mieru.ServiceOptions{
 		Handler:        handler,
 		TrafficPattern: singPat,
@@ -706,6 +702,16 @@ func runUpstreamClientToSingServer(t *testing.T, singPat *mieru.TrafficPattern, 
 		acceptWG.Wait()
 	})
 
+	return handler, listeners
+}
+
+func runUpstreamClientToSingServer(t *testing.T, singPat *mieru.TrafficPattern, upPat *appctlpb.TrafficPattern) {
+	startPort, ports := pickAdjacentPortRange(t)
+	users := []mieru.User[string]{
+		{User: "alice", Username: "alice", Password: "alice-password"},
+		{User: "bob", Username: "bob", Password: "bob-password"},
+	}
+	handler, listeners := startSingServer(t, startPort, users, singPat)
 	tcpDst := startTCPEchoServer(t)
 	udpDst := startUDPEchoServer(t)
 

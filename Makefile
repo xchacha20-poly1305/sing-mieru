@@ -1,15 +1,24 @@
-.PHONY: test test_e2e fmt lint lint_install proto proto_pull proto_update
+.PHONY: test test_e2e bench_e2e fmt lint lint_install proto proto_pull proto_update
 
 export GOTOOLCHAIN := local
 unexport GOROOT
 
 MIERU_REF ?= main
+BENCH_TIME ?= 1s
+BENCH_COUNT ?= 3
 
 test:
 	go test -race ./...
 
 test_e2e:
 	cd e2e && go test -race ./...
+
+bench_e2e:
+	@mkdir -p artifacts
+	@result=$$(mktemp artifacts/e2e-bench.XXXXXXXX); \
+	echo "Results in $$result"; \
+	(cd e2e && go test -run '^$$' -bench '^BenchmarkE2E$$' -benchtime=$(BENCH_TIME) -count=$(BENCH_COUNT)) > "$$result" 2>&1; \
+	status=$$?; cat "$$result"; exit $$status
 
 fmt:
 	@golangci-lint fmt
