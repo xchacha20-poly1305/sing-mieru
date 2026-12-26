@@ -63,6 +63,10 @@ jobs:
   build_darwin:
     name: macOS
     runs-on: macos-latest
+    # A queue timeout produces no runner outputs. Fail executed tests in the job below.
+    continue-on-error: true
+    outputs:
+      status: ${{ job.status }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -75,3 +79,12 @@ jobs:
         run: |
           make test
           make test_e2e
+  check_darwin:
+    name: Check macOS result
+    needs: build_darwin
+    if: ${{ !cancelled() && needs.build_darwin.outputs.status != '' && needs.build_darwin.outputs.status != 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::error::macOS job ended with ${{ needs.build_darwin.outputs.status }}"
+          exit 1
