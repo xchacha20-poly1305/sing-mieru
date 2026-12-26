@@ -18,6 +18,17 @@ import (
 	"github.com/sagernet/sing/protocol/socks/socks5"
 )
 
+type keepSessionKey struct{}
+
+func ContextWithKeepSession(ctx context.Context) context.Context {
+	return context.WithValue(ctx, (*keepSessionKey)(nil), true)
+}
+
+func keepSessionFromContext(ctx context.Context) bool {
+	keep, _ := ctx.Value((*keepSessionKey)(nil)).(bool)
+	return keep
+}
+
 // MultiplexingLevel controls how aggressively sessions share TCP underlays.
 type MultiplexingLevel int
 
@@ -285,7 +296,8 @@ func (c *Client) retireUnderlays(timerGen uint64) {
 				underlay.disabledAt = now
 			}
 		}
-		if idle && (closeIdle || (underlay.disabled && now.Sub(underlay.disabledAt) >= c.idleDuration)) {
+		closeOnIdle := closeIdle && (underlay.warmupDone == nil || underlay.disabled)
+		if idle && (closeOnIdle || (underlay.disabled && now.Sub(underlay.disabledAt) >= c.idleDuration)) {
 			underlay.drainLocked(c.idleDuration)
 		}
 		underlay.access.Unlock()
@@ -317,6 +329,7 @@ func (c *Client) acquireSession(ctx context.Context) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	keepSession := keepSessionFromContext(ctx) && c.multiplexFactor > 0
 	c.retireUnderlays(0)
 
 	c.access.Lock()
@@ -324,6 +337,7 @@ func (c *Client) acquireSession(ctx context.Context) (*Session, error) {
 		c.access.Unlock()
 		return nil, ErrClientClosed
 	}
+	var chosen *tcpUnderlay
 	var eligible []*tcpUnderlay
 	if c.multiplexFactor > 0 {
 		for _, underlay := range c.underlays {
@@ -332,14 +346,19 @@ func (c *Client) acquireSession(ctx context.Context) (*Session, error) {
 			}
 			underlay.access.Lock()
 			ok := !underlay.disabled && !underlay.closedFlag
+			if ok && !keepSession && underlay.claimWarmupLocked() {
+				chosen = underlay
+			}
 			underlay.access.Unlock()
+			if chosen != nil {
+				break
+			}
 			if ok {
 				eligible = append(eligible, underlay)
 			}
 		}
 	}
-	var chosen *tcpUnderlay
-	if len(eligible) > 0 && c.multiplexFactor > 0 {
+	if chosen == nil && len(eligible) > 0 {
 		r := mrand.IntN(len(eligible)*c.multiplexFactor + 1)
 		if r < len(eligible)*c.multiplexFactor {
 			candidate := eligible[r/c.multiplexFactor]
@@ -351,7 +370,7 @@ func (c *Client) acquireSession(ctx context.Context) (*Session, error) {
 	c.access.Unlock()
 
 	if chosen != nil {
-		session, err := chosen.openClientSession()
+		session, err := chosen.openClientSession(keepSession)
 		chosen.donePending()
 		if err == nil {
 			c.attachSessionCloseHook(session, chosen)
@@ -367,7 +386,7 @@ func (c *Client) acquireSession(ctx context.Context) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	session, err := underlay.openClientSession()
+	session, err := underlay.openClientSession(keepSession)
 	underlay.donePending()
 	if err != nil {
 		_ = underlay.Close()
@@ -392,7 +411,7 @@ func (c *Client) attachSessionCloseHook(session *Session, underlay *tcpUnderlay)
 	session.NotifyClose(func() {
 		if c.multiplexFactor == 0 || c.closeIdle.Load() {
 			underlay.access.Lock()
-			if underlay.idleLocked() {
+			if underlay.warmupDone == nil && underlay.idleLocked() {
 				underlay.drainLocked(c.idleDuration)
 			}
 			underlay.access.Unlock()

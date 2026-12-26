@@ -62,6 +62,7 @@ type tcpUnderlay struct {
 	drainTimer       *time.Timer
 	disabledAt       time.Time
 	pendingSessions  int
+	warmupDone       <-chan struct{}
 	closedFlag       bool
 	closeErr         error
 	readLoopDone     chan struct{}
@@ -236,6 +237,19 @@ func (u *tcpUnderlay) drainLocked(timeout time.Duration) {
 	u.signalWrite()
 }
 
+// Reserve the next session before clearing the idle exemption, so a concurrent
+// session close cannot drain the transport between selection and attachment.
+func (u *tcpUnderlay) claimWarmupLocked() bool {
+	select {
+	case <-u.warmupDone:
+		u.warmupDone = nil
+		u.pendingSessions++
+		return true
+	default:
+		return false
+	}
+}
+
 func (u *tcpUnderlay) addPending() bool {
 	u.access.Lock()
 	defer u.access.Unlock()
@@ -254,7 +268,7 @@ func (u *tcpUnderlay) donePending() {
 	u.access.Unlock()
 }
 
-func (u *tcpUnderlay) openClientSession() (*Session, error) {
+func (u *tcpUnderlay) openClientSession(keepSession bool) (*Session, error) {
 	u.access.Lock()
 	if u.closedFlag {
 		u.access.Unlock()
@@ -276,6 +290,9 @@ func (u *tcpUnderlay) openClientSession() (*Session, error) {
 		}
 	}
 	s := newSession(u, sessionID, true)
+	if keepSession {
+		u.warmupDone = s.closedCh
+	}
 	u.sessions[sessionID] = s
 	u.sessionOrder = append(u.sessionOrder, sessionID)
 	u.access.Unlock()
