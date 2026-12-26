@@ -478,12 +478,11 @@ func readSegmentBody(
 		}
 		totalRead += wirePayloadLen
 
-		var aeadInput []byte
-		var decodedBuf *buf.Buffer
+		payloadBuf = encBuf
 		if isLowEntropyProtocol(meta.protocol) {
 			encodedBody := encBuf.Bytes()[:meta.payloadLen]
 			tag := encBuf.Bytes()[meta.payloadLen:]
-			decodedBuf = buf.NewSize(int(meta.extractedPayloadLen) + aeadOverhead)
+			decodedBuf := buf.NewSize(int(meta.extractedPayloadLen) + aeadOverhead)
 			decoded, err := decodeLowEntropy(
 				decodedBuf.Extend(0),
 				encodedBody,
@@ -498,23 +497,19 @@ func readSegmentBody(
 				return nil, totalRead, err
 			}
 			decoded = append(decoded, tag...)
-			aeadInput = decoded
-		} else {
-			aeadInput = encBuf.Bytes()
+			decodedBuf.Truncate(len(decoded))
+			encBuf.Release()
+			payloadBuf = decodedBuf
 		}
 
-		plainLen := len(aeadInput) - aeadOverhead
-		payloadBuf = buf.NewSize(plainLen)
-		plain, err := recvCipher.open(payloadBuf.Extend(0), aeadInput)
-		if decodedBuf != nil {
-			decodedBuf.Release()
-		}
-		encBuf.Release()
+		// Metadata has already consumed the nonce. Open the payload in place.
+		ciphertext := payloadBuf.Bytes()
+		plain, err := recvCipher.open(ciphertext[:0], ciphertext)
 		if err != nil {
 			payloadBuf.Release()
 			return nil, totalRead, err
 		}
-		payloadBuf.Resize(0, len(plain))
+		payloadBuf.Truncate(len(plain))
 	}
 
 	// padding 2
@@ -631,7 +626,8 @@ func (u *tcpUnderlay) dispatchSegment(meta segmentMeta, payload *buf.Buffer) {
 
 func (u *tcpUnderlay) writeLoop() {
 	defer close(u.writeLoopDone)
-	var wireBuf []byte
+	var wireBuf *buf.Buffer
+	defer func() { wireBuf.Release() }()
 
 	for {
 		// Sample before scanning: a concurrent Close may enqueue the last
@@ -652,7 +648,7 @@ func (u *tcpUnderlay) writeLoop() {
 		}
 
 		var err error
-		wireBuf, err = u.encodeAndWriteSegment(wireBuf[:0], seg, owner)
+		wireBuf, err = u.encodeAndWriteSegment(wireBuf, seg, owner)
 		seg.release()
 		if owner != nil {
 			owner.afterSegmentWritten(seg.meta)
@@ -706,7 +702,7 @@ func (u *tcpUnderlay) nextOutboundSegment() (wireSegment, *Session, bool) {
 	return wireSegment{}, nil, false
 }
 
-func (u *tcpUnderlay) encodeAndWriteSegment(dst []byte, seg wireSegment, owner *Session) ([]byte, error) {
+func (u *tcpUnderlay) encodeAndWriteSegment(wireBuf *buf.Buffer, seg wireSegment, owner *Session) (*buf.Buffer, error) {
 	meta := seg.meta
 	meta.timestamp = currentTimestampMinutes(u.timeFunc())
 
@@ -763,11 +759,11 @@ func (u *tcpUnderlay) encodeAndWriteSegment(dst []byte, seg wireSegment, owner *
 			}
 			halfMask, err := randomLowEntropyHalfMask(leMode)
 			if err != nil {
-				return dst, err
+				return wireBuf, err
 			}
 			encLen, err := lowEntropyEncodedLen(leMode, len(plainPayload))
 			if err != nil {
-				return dst, err
+				return wireBuf, err
 			}
 			meta.lowEntropyMode = leMode
 			meta.lowEntropyMask = halfMask
@@ -781,14 +777,23 @@ func (u *tcpUnderlay) encodeAndWriteSegment(dst []byte, seg wireSegment, owner *
 
 	var plainMeta [metadataSize]byte
 	if err := meta.marshal(plainMeta[:]); err != nil {
-		return dst, err
+		return wireBuf, err
 	}
+
+	// Reuse one pooled allocation across writes, including both tags and
+	// the largest padding so random padding lengths don't trigger growth.
+	size := nonceSize + metadataSize + 2*aeadOverhead + 2*maxPaddingLen + int(meta.payloadLen)
+	if wireBuf == nil || wireBuf.Cap() < size {
+		wireBuf.Release()
+		wireBuf = buf.NewSize(size)
+	}
+	dst := wireBuf.FreeBytes()[:0]
 
 	// Encrypt metadata (emits 24-byte nonce on very first segment in this direction).
 	var err error
 	dst, err = u.sendCipher.seal(dst, plainMeta[:])
 	if err != nil {
-		return dst, err
+		return wireBuf, err
 	}
 
 	// Append padding 1.
@@ -803,21 +808,21 @@ func (u *tcpUnderlay) encodeAndWriteSegment(dst []byte, seg wireSegment, owner *
 			sealedPayload, sealErr := u.sendCipher.seal(sealedBuf.Extend(0), plainPayload)
 			if sealErr != nil {
 				sealedBuf.Release()
-				return dst, sealErr
+				return wireBuf, sealErr
 			}
 			body := sealedPayload[:len(plainPayload)]
 			tag := sealedPayload[len(plainPayload):]
 			dst, err = encodeLowEntropy(dst, body, meta.lowEntropyMode, meta.lowEntropyMask, meta.lowEntropyRotation, u.lowEntropyPaddingBit)
 			if err != nil {
 				sealedBuf.Release()
-				return dst, err
+				return wireBuf, err
 			}
 			dst = append(dst, tag...)
 			sealedBuf.Release()
 		} else {
 			dst, err = u.sendCipher.seal(dst, plainPayload)
 			if err != nil {
-				return dst, err
+				return wireBuf, err
 			}
 		}
 	}
@@ -831,9 +836,9 @@ func (u *tcpUnderlay) encodeAndWriteSegment(dst []byte, seg wireSegment, owner *
 	u.firstWriteDone = true
 
 	if err := u.pattern.TCPFragment.write(u.conn, dst, isFirstWrite, isSession); err != nil {
-		return dst, err
+		return wireBuf, err
 	}
 	u.outBytes.Add(int64(len(dst)))
 	u.touchActivity()
-	return dst, nil
+	return wireBuf, nil
 }

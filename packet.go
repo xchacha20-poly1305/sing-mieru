@@ -1,7 +1,6 @@
 package mieru
 
 import (
-	"bytes"
 	"encoding/binary"
 	"io"
 	"math"
@@ -109,7 +108,11 @@ func (c *PacketConn) NeedAdditionalReadDeadline() bool {
 }
 
 func (c *PacketConn) FrontHeadroom() int {
-	return udpFrameHeaderLen + socksUDPPrefixLen + M.MaxSocksaddrLength
+	size := udpFrameHeaderLen + socksUDPPrefixLen + M.MaxSocksaddrLength
+	if !c.writeDone.Load() {
+		size += socks5RequestLen(c.earlyDest)
+	}
+	return size
 }
 
 func (c *PacketConn) RearHeadroom() int {
@@ -160,24 +163,6 @@ func (c *PacketConn) Close() error {
 		_ = c.cache.Close()
 	}
 	return err
-}
-
-func (c *PacketConn) ensureEarlyRequestSentLocked() ([]byte, error) {
-	if c.writeHandshakeErr != nil {
-		return nil, c.writeHandshakeErr
-	}
-	if c.writeDone.Load() {
-		return nil, nil
-	}
-	reqBuf, err := encodeSocks5Request(socks5.CommandUDPAssociate, c.earlyDest, nil)
-	if err != nil {
-		c.writeHandshakeErr = err
-		_ = c.session.Close()
-		return nil, err
-	}
-	raw := bytes.Clone(reqBuf.Bytes())
-	reqBuf.Release()
-	return raw, nil
 }
 
 func (c *PacketConn) ensureEarlyResponseReadLocked() error {
@@ -232,28 +217,6 @@ func (c *PacketConn) ensureEarlyResponseReadLocked() error {
 	return nil
 }
 
-func encodeUDPFrameInto(dst *buf.Buffer, destination M.Socksaddr, payload []byte) error {
-	addrLen := M.SocksaddrSerializer.AddrPortLen(destination)
-	innerLen := socksUDPPrefixLen + addrLen + len(payload)
-	if innerLen > math.MaxUint16 {
-		return E.Cause(ErrInvalidUDPFrame, "datagram exceeds 65535 bytes")
-	}
-	common.Must(
-		dst.WriteByte(udpFrameMarkerStart),
-		binary.Write(dst, binary.BigEndian, uint16(innerLen)),
-		dst.WriteZeroN(socksUDPPrefixLen),
-	)
-	if err := M.SocksaddrSerializer.WriteAddrPort(dst, destination); err != nil {
-		return err
-	}
-	if len(payload) > 0 {
-		if _, err := dst.Write(payload); err != nil {
-			return err
-		}
-	}
-	return dst.WriteByte(udpFrameMarkerEnd)
-}
-
 func (c *PacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -271,58 +234,47 @@ func (c *PacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) er
 		return E.Cause(ErrInvalidUDPFrame, "datagram exceeds 65535 bytes")
 	}
 
-	// Early 0-RTT: combine SOCKS5 UDP ASSOCIATE request + first framed datagram in one write.
-	if !c.writeDone.Load() {
-		defer buffer.Release()
-		reqPrefix, err := c.ensureEarlyRequestSentLocked()
-		if err != nil {
-			return err
-		}
-		out := buf.NewSize(len(reqPrefix) + headerLen + buffer.Len() + udpFrameTrailerLen)
-		_, _ = out.Write(reqPrefix)
-		if err := encodeUDPFrameInto(out, destination, buffer.Bytes()); err != nil {
-			out.Release()
-			c.writeHandshakeErr = err
-			_ = c.session.Close()
-			return err
-		}
-		if err := c.session.WriteBuffer(out); err != nil {
-			c.writeHandshakeErr = err
-			_ = c.session.Close()
-			return err
-		}
-		c.writeDone.Store(true)
-		return nil
+	// Include the 0-RTT UDP ASSOCIATE request before the first frame.
+	early := !c.writeDone.Load()
+	if early {
+		headerLen += socks5RequestLen(c.earlyDest)
+	}
+	if buffer.Start() < headerLen || buffer.FreeLen() < udpFrameTrailerLen {
+		out := buf.NewSize(headerLen + buffer.Len() + udpFrameTrailerLen)
+		out.Resize(headerLen, 0)
+		_, _ = out.Write(buffer.Bytes())
+		buffer.Release()
+		buffer = out
 	}
 
-	// Fast path: encode frame header and trailing 0xff in-place when caller reserved headroom.
-	if buffer.Start() >= headerLen && buffer.FreeLen() >= udpFrameTrailerLen {
-		header := buf.With(buffer.ExtendHeader(headerLen))
+	header := buf.With(buffer.ExtendHeader(headerLen))
+	var err error
+	if early {
+		err = writeSocks5Request(header, socks5.CommandUDPAssociate, c.earlyDest)
+	}
+	if err == nil {
 		common.Must(
 			header.WriteByte(udpFrameMarkerStart),
 			binary.Write(header, binary.BigEndian, uint16(innerLen)),
 			header.WriteZeroN(socksUDPPrefixLen),
 		)
-		if err := M.SocksaddrSerializer.WriteAddrPort(header, destination); err != nil {
-			buffer.Release()
-			return err
-		}
-		if err := buffer.WriteByte(udpFrameMarkerEnd); err != nil {
-			buffer.Release()
-			return err
-		}
-		return c.session.WriteBuffer(buffer)
+		err = M.SocksaddrSerializer.WriteAddrPort(header, destination)
 	}
-
-	// Fallback when caller did not reserve front/rear headroom.
-	out := buf.NewSize(headerLen + buffer.Len() + udpFrameTrailerLen)
-	err := encodeUDPFrameInto(out, destination, buffer.Bytes())
-	buffer.Release()
 	if err != nil {
-		out.Release()
-		return err
+		buffer.Release()
+	} else {
+		common.Must(buffer.WriteByte(udpFrameMarkerEnd))
+		err = c.session.WriteBuffer(buffer)
 	}
-	return c.session.WriteBuffer(out)
+	if early {
+		if err != nil {
+			c.writeHandshakeErr = err
+			_ = c.session.Close()
+		} else {
+			c.writeDone.Store(true)
+		}
+	}
+	return err
 }
 
 func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
@@ -331,6 +283,9 @@ func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return 0, E.Cause(ErrInvalidUDPFrame, "invalid destination address")
 	}
 	headerLen := udpFrameHeaderLen + socksUDPPrefixLen + M.SocksaddrSerializer.AddrPortLen(destination)
+	if !c.writeDone.Load() {
+		headerLen += socks5RequestLen(c.earlyDest)
+	}
 	b := buf.NewSize(headerLen + len(p) + udpFrameTrailerLen)
 	b.Resize(headerLen, 0)
 	_, _ = b.Write(p)
@@ -394,16 +349,14 @@ func (c *PacketConn) readRawFrameLocked() (*buf.Buffer, M.Socksaddr, error) {
 		return nil, M.Socksaddr{}, E.Cause(ErrInvalidUDPFrame, "socks5 udp fragmentation unsupported")
 	}
 
-	reader := bytes.NewReader(inner[socksUDPPrefixLen:])
-	destination, err := M.SocksaddrSerializer.ReadAddrPort(reader)
+	// Exclude the trailer before reading the address, leaving just the payload.
+	frameBuf.Truncate(innerLen)
+	frameBuf.Advance(socksUDPPrefixLen)
+	destination, err := M.SocksaddrSerializer.ReadAddrPort(frameBuf)
 	if err != nil {
 		frameBuf.Release()
 		return nil, M.Socksaddr{}, E.Cause(ErrInvalidUDPFrame, "parse socks5 udp address: ", err)
 	}
-	addrBytes := len(inner[socksUDPPrefixLen:]) - reader.Len()
-	// Slice frameBuf in-place to the exact payload range (length may be 0).
-	frameBuf.Advance(socksUDPPrefixLen + addrBytes)
-	frameBuf.Truncate(innerLen - (socksUDPPrefixLen + addrBytes))
 	return frameBuf, destination, nil
 }
 

@@ -19,13 +19,23 @@ import (
 
 const socksHandshakeTimeout = 10 * time.Second
 
+func socks5RequestLen(destination M.Socksaddr) int {
+	return 3 + M.SocksaddrSerializer.AddrPortLen(destination)
+}
+
+func writeSocks5Request(buffer *buf.Buffer, cmd byte, destination M.Socksaddr) error {
+	common.Must(
+		buffer.WriteByte(socks5.Version),
+		buffer.WriteByte(cmd),
+		buffer.WriteZero(),
+	)
+	return M.SocksaddrSerializer.WriteAddrPort(buffer, destination)
+}
+
 func encodeSocks5Request(cmd byte, destination M.Socksaddr, extra []byte) (*buf.Buffer, error) {
-	reqLen := 3 + M.SocksaddrSerializer.AddrPortLen(destination)
+	reqLen := socks5RequestLen(destination)
 	buffer := buf.NewSize(reqLen + len(extra))
-	if err := socks5.WriteRequest(buffer, socks5.Request{
-		Command:     cmd,
-		Destination: destination,
-	}); err != nil {
+	if err := writeSocks5Request(buffer, cmd, destination); err != nil {
 		buffer.Release()
 		return nil, err
 	}
@@ -107,7 +117,7 @@ func (c *clientEarlyConn) FrontHeadroom() int {
 	if c.writeDone.Load() {
 		return 0
 	}
-	return 3 + M.SocksaddrSerializer.AddrPortLen(c.destination)
+	return socks5RequestLen(c.destination)
 }
 
 func (c *clientEarlyConn) WriterReplaceable() bool {
@@ -222,15 +232,10 @@ func (c *clientEarlyConn) sendRequestBufferOnce(buffer *buf.Buffer) error {
 	if c.writeDone.Load() {
 		return c.session.WriteBuffer(buffer)
 	}
-	reqLen := 3 + M.SocksaddrSerializer.AddrPortLen(c.destination)
+	reqLen := socks5RequestLen(c.destination)
 	if buffer.Start() >= reqLen {
 		header := buf.With(buffer.ExtendHeader(reqLen))
-		common.Must(
-			header.WriteByte(socks5.Version),
-			header.WriteByte(socks5.CommandConnect),
-			header.WriteZero(),
-		)
-		if err := M.SocksaddrSerializer.WriteAddrPort(header, c.destination); err != nil {
+		if err := writeSocks5Request(header, socks5.CommandConnect, c.destination); err != nil {
 			buffer.Release()
 			c.writeErr = err
 			_ = c.session.Close()

@@ -1,7 +1,6 @@
 package mieru
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -314,15 +313,10 @@ func TestServiceNewConnectionOnCloseContract(t *testing.T) {
 				firstDone <- err
 				return
 			}
-			var bufCapture bytes.Buffer
 			teeConn := &recordingReadConn{
-				Conn:  rawConn,
-				buf:   &bufCapture,
-				limit: len(recordedHeader),
-				onFull: func() {
-					copy(recordedHeader[:], bufCapture.Bytes())
-					close(headerCaptured)
-				},
+				Conn:   rawConn,
+				header: buf.With(recordedHeader[:]),
+				onFull: func() { close(headerCaptured) },
 			}
 			firstDone <- service.NewConnection(t.Context(), teeConn, M.SocksaddrFromNet(rawConn.RemoteAddr()).Unwrap(), nil)
 		}()
@@ -379,25 +373,16 @@ func TestServiceNewConnectionOnCloseContract(t *testing.T) {
 
 type recordingReadConn struct {
 	net.Conn
-	buf      *bytes.Buffer
-	limit    int
-	onFull   func()
-	notified bool
+	header *buf.Buffer
+	onFull func()
 }
 
 func (c *recordingReadConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	if n > 0 && !c.notified {
-		need := c.limit - c.buf.Len()
-		if need > 0 {
-			take := min(n, need)
-			_, _ = c.buf.Write(p[:take])
-			if c.buf.Len() >= c.limit {
-				c.notified = true
-				if c.onFull != nil {
-					c.onFull()
-				}
-			}
+	if n > 0 && !c.header.IsFull() {
+		_, _ = c.header.Write(p[:min(n, c.header.FreeLen())])
+		if c.header.IsFull() {
+			c.onFull()
 		}
 	}
 	return n, err
